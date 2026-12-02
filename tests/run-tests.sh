@@ -21,6 +21,13 @@ case "$kind" in chal) printf '<script>document.cookie="aureo_fv=1";location.relo
 printf '%s %s 0.2' "$code" "${ttfb:-0.1}"
 STUB
 chmod +x "$T/curl"; export PATH="$T:$PATH"
+# Isolation: every request must hit a stub; no test may ever reach a real notification service. Should a
+# stub dir ever be noexec, the real curl would run: it then meets a dead proxy (no ntfy.sh, no shop), and stubchk refuses.
+export https_proxy=http://127.0.0.1:9 http_proxy=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9
+unset no_proxy NO_PROXY
+stubchk() { printf '#!/bin/sh\nexit 0\n' >"$1/.exec-probe"; chmod +x "$1/.exec-probe"
+  if "$1/.exec-probe" && [ "$(PATH="$1:$PATH" command -v curl)" = "$1/curl" ]; then rm -f "$1/.exec-probe"; else echo "REFUSED: stubs in $1 cannot execute here"; exit 2; fi; }
+stubchk "$T"
 export NTFY_BASE=x HB_PATH=/hb DRILL_MON_BASE=t MONITOR_LIB=1 CANARY_PATH=/shop/?filter_color=black
 # shellcheck disable=SC1090
 . "$M"
@@ -84,7 +91,7 @@ cat >"$G/curl" <<'STUB'
 w=; U=; d=; p=; while [ $# -gt 0 ]; do case "$1" in -w) w=$2; shift;; -d) d=$2; shift;; -H) case "$2" in Priority:*) p=${2#Priority: };; esac; shift;; -o|-m|-A) shift;; -*) ;; *) U=$1;; esac; shift; done
 printf '%s|%s|%s\n' "$U" "$p" "$d" >>"$LOG"; [ -n "$w" ] && printf 200; exit 0
 STUB
-printf '#!/usr/bin/env bash\ncat >/dev/null\n' >"$G/jq"; chmod +x "$G/curl" "$G/jq"
+printf '#!/usr/bin/env bash\ncat >/dev/null\n' >"$G/jq"; chmod +x "$G/curl" "$G/jq"; stubchk "$G"
 g5a() { : >"$LOG"; ( unset MONITOR_LIB; PATH="$G:$PATH" NTFY_BASE=x HB_PATH=/hb DRILL_MON_BASE=drill G5A_DRILL=1 G5A_NONCE=$1 G5A_GAP=0 G5A_SETTLE=0 bash "$M" >/dev/null 2>&1 ); echo $?; }
 t g5a-exit-0 0 g5a N0nce-1
 t g5a-two-publishes 2 grep -c '^https://ntfy.sh/x-alert|default|AUREO G5a DRILL .* N0nce-1 — test, no action needed (' "$LOG"
@@ -103,6 +110,7 @@ while [ $# -gt 0 ]; do case "$1" in -o) o=$2; shift;; -D) D=$2; shift;; -w) w=$2
 case "$U" in https://ntfy.sh/*) [ -n "$d" ] && { printf '%s|%s|%s|%s\n' "${U#https://ntfy.sh/}" "$ti" "$pr" "$d" >>"$PUBLOG"; [ -n "$w" ] && printf 200; }
     case "$U" in *-alert/json\?poll=1*) [ -n "${PREV:-}" ] && printf '%s\n' "$PREV";; esac; exit 0;;   # PREV = last "<epoch> <message>"
   https://api.ipify.org*) printf '203.0.113.7'; exit 0;; esac
+[ -n "${FETCH_DELAY:-}" ] && sleep "$FETCH_DELAY"   # a slow / hanging shop (run-deadline tests)
 p=${U#https://aureo-collection.com}; q=${p%%\?*}
 code=200 srv=LiteSpeed kind=shop loc= l3=
 case "$q" in /cart/|/it/cart-it/) kind=cart;; /checkout/) code=302 kind=empty loc=https://aureo-collection.com/cart/;;
@@ -127,7 +135,7 @@ cat >"$W/openssl" <<'STUB'
 #!/usr/bin/env bash
 cat >/dev/null; case "$1" in s_client) echo "    Verify return code: ${TLSV:-0} (ok)";; x509) echo "notAfter=Dec 31 00:00:00 2030 GMT";; esac
 STUB
-printf '#!/usr/bin/env bash\ncat\n' >"$W/jq"; chmod +x "$W/curl" "$W/openssl" "$W/jq"   # stub poll output is already "<epoch> <message>"
+printf '#!/usr/bin/env bash\ncat\n' >"$W/jq"; chmod +x "$W/curl" "$W/openssl" "$W/jq"; stubchk "$W"   # stub poll output is already "<epoch> <message>"
 wr() { : >"$PUBLOG"; : >"$W/sum"; ( unset MONITOR_LIB B0_EXPECT LOC SHOP_CODE SHOP_SERVER SCEN; PATH="$W:$PATH" MODE=$1 TLSV=${2:-0} PREV="${PREV:-}" NTFY_BASE=x DRILL_MON_BASE=t RETRY_GAP=0 GITHUB_STEP_SUMMARY="$W/sum" \
   B0_EXPECT=absent KEYLESS_PATH=/kl-secret CANARY_PATH='/shop/?filter_color=black' HB_PATH=/hb-secret.txt bash "$M" >"$W/out" 2>&1 ); echo $?; }
 pubs() { grep -c . "$PUBLOG"; }; pubf() { cut -d'|' -f"$1" "$PUBLOG" | head -1; }
@@ -230,6 +238,45 @@ t episode-alert-still-recovers-after-inconclusive "AUREO RECOVERED|default" eval
 mk_prev "900 INCONCLUSIVE blocked:x"
 t episode-then-real-failure-is-urgent "AUREO SALES/WALL ALERT|urgent" eval 'wr cartdown >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
 t episode-then-real-failure-exit-1 1 wr cartdown
+# ---- host page dedupe: an unresolved HOST-STORE-DOWN from the server-side check covers the monitor ALERT -------------------------------
+mk_prev "300 HOST-STORE-DOWN origin 5xx 87% of 312 req, 3 min"
+t host-covers-exit-0 0 wr cartdown;          t host-covers-one-record 1 pubs
+t host-covers-silent "AUREO SALES/WALL ALERT (host page already sent)|min" eval 'cut -d"|" -f2,3 "$PUBLOG"'
+t host-covers-marker "ALERT confirmed:cart-en covered=host-store-down cart-en:cart_http_500[confirmed];" eval 'pubf 4 | cut -d" " -f1-4'
+t host-covers-summary 1 grep -c '^result: COVERED BY HOST PAGE (HOST-STORE-DOWN unresolved): confirmed:cart-en' "$W/sum"
+t host-ambiguous-collector-unproven-loud "AUREO MONITOR FAILURE - STORE STATUS UNVERIFIED|urgent" eval 'wr ambiguous >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+mk_prev "900 HOST-STORE-DOWN x" "300 HOST-STORE-RECOVERED x"
+t host-resolved-loud "AUREO SALES/WALL ALERT|urgent" eval 'wr cartdown >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+t host-resolved-exit-1 1 wr cartdown
+mk_prev "300 HOST-ALERT external monitor silent for 40 min (no heartbeat)"
+t host-deadman-does-not-cover "AUREO SALES/WALL ALERT|urgent" eval 'wr cartdown >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+mk_prev "300 HOST-STORE-DOWNTIME x"
+t host-prefix-exact "AUREO SALES/WALL ALERT|urgent" eval 'wr cartdown >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+mk_prev "900 HOST-STORE-DOWN x" "600 ALERT confirmed:cart-en covered=host-store-down x"
+t host-covered-repeat-quiet 0 eval 'wr cartdown >/dev/null; pubs'
+mk_prev "900 HOST-STORE-DOWN x" "600 ALERT confirmed:cart-en covered=host-store-down x" "300 HOST-STORE-RECOVERED x"
+t host-covered-then-host-recovered-still-failing-loud "AUREO SALES/WALL ALERT|urgent" eval 'wr cartdown >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+mk_prev "900 HOST-STORE-DOWN x" "600 ALERT confirmed:cart-en covered=host-store-down x" "300 HOST-STORE-RECOVERED x"
+t host-covered-recovery-silent "AUREO RECOVERED|min" eval 'wr normal >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+mk_prev "300 HOST-STORE-DOWN x"
+t host-down-healthy-run-silent 0 eval 'wr normal >/dev/null; pubs'
+# a collector that died after paging must not silence the monitor (no HOST-STORE-RECOVERED can ever come)
+mk_prev "300 HOST-STORE-DOWN x"
+t host-down-but-collector-dead-loud "AUREO SALES/WALL ALERT|urgent" eval 'wr hbstale >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+mk_prev "300 HOST-STORE-DOWN x"
+t host-down-collector-unchecked-loud "AUREO SALES/WALL ALERT|urgent" eval 'CHECK_BUDGET=2 FETCH_DELAY=1 wr transport >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+t host-down-does-not-break-episode-awk 1 eval 'mk_prev "900 INCONCLUSIVE blocked:x" "300 HOST-STORE-DOWN x"; wr challenge >/dev/null; grep -c "inconclusive recorded (episode 1[5-9] min old" "$W/out"'
+# ---- run deadline: the decision must run even when the shop hangs and the checks would exceed the job limit ---------------------------------------------------
+unset PREV
+t deadline-zero-exit-0 0 eval 'CHECK_BUDGET=0 wr normal'
+t deadline-zero-all-skipped 8 grep -c '^skip .* (run deadline 0 s)' "$W/out"
+t deadline-zero-not-a-pass 0 grep -c 'ALL PASS' "$W/sum"
+t deadline-zero-summary 1 grep -c '^NOT CHECKED (run deadline): cart-en cart-it checkout-en checkout-it p06-l3 b0 tls collector-dead-man' "$W/sum"
+mk_prev "600 ALERT confirmed:cart-en x"
+t deadline-no-false-recovery 0 eval 'CHECK_BUDGET=0 wr normal >/dev/null; pubs'
+unset PREV
+t deadline-mid-run-decision-runs "AUREO SALES/WALL ALERT|urgent" eval 'CHECK_BUDGET=2 FETCH_DELAY=1 wr transport >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+t deadline-mid-run-skips-rest 1 eval 'n=$(grep -c "^skip " "$W/out"); [ "$n" -ge 1 ] && echo 1 || echo 0'
 unset PREV
 wrd() { : >"$PUBLOG"; ( unset MONITOR_LIB B0_EXPECT LOC SHOP_CODE SHOP_SERVER SCEN; PATH="$W:$PATH" MODE=$1 MONITOR_DRY=1 NTFY_BASE=x DRILL_MON_BASE=drill RETRY_GAP=0 \
   B0_EXPECT=absent KEYLESS_PATH=/kl-secret CANARY_PATH='/shop/?filter_color=black' HB_PATH=/hb-secret.txt bash "$M" >"$W/out" 2>&1 ); echo $?; }

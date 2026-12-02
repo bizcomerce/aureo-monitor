@@ -36,7 +36,7 @@ LASTF=$(mktemp); LASTX=$(mktemp)
 san() { tr -cd 'A-Za-z0-9._,/+:=-' | cut -c1-"${1:-60}"; }   # allow-list filter for anything the remote side controls
 fetch() {
   local h b nc=(); h=$(mktemp); b=$(mktemp); [ "${2:-}" = nocache ] && nc=(-H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
-  local w; w=$(curl -sS -m 30 -A "$UA" "${nc[@]}" -o "$b" -D "$h" -w '%{http_code} %{time_starttransfer} %{time_total} %{remote_ip} %{http_version} %{time_connect} %{time_appconnect}' "$BASE$1" 2>/dev/null) || w="000 0 30 - - 0 0"
+  local w; w=$(curl -sS -m "${FETCH_MAX:-20}" -A "$UA" "${nc[@]}" -o "$b" -D "$h" -w '%{http_code} %{time_starttransfer} %{time_total} %{remote_ip} %{http_version} %{time_connect} %{time_appconnect}' "$BASE$1" 2>/dev/null) || w="000 0 ${FETCH_MAX:-20} - - 0 0"
   read -r F_CODE F_TTFB F_TOTAL F_RIP F_HV F_TCONN F_TTLS <<<"$w"
   F_LOC=$(tr -d '\r' <"$h" | sed -n 's/^[Ll]ocation: *//p' | head -1)
   F_WALL=$(tr -d '\r' <"$h" | sed -n 's/^[Xx]-[Aa]ureo-[Ww]all: *//p' | head -1)
@@ -156,9 +156,16 @@ fi
 # Each final failure gets a verdict from the class of the response that failed it (the last fetch of the failing attempt):
 #   challenge -> blocked (hosting challenge layer answered, the shop was never asked); unknown -> ambiguous;
 #   origin / proxy_5xx / transport / tls / no fingerprint -> confirmed (fail safe: a genuine failure is never downgraded).
-VERDS=(); DIAG=(); XDIAG=(); CONTROL=()
+VERDS=(); DIAG=(); XDIAG=(); CONTROL=(); SKIPPED=()
+# Run deadline: a hanging shop can make every check take 30 s + 20 s + 30 s, so without a budget the job can hit its time
+# limit and be cancelled BEFORE the decision below runs, and no alert is sent. A check starts only while less than
+# CHECK_BUDGET s (default 240) have passed, and a failure found after the budget is final without its retry. Skipped checks are
+# listed in the summary as NOT CHECKED (never as a pass). The decision and the publish therefore always run inside the job limit.
+RUN_T0=$(date +%s); budget_left() { [ $(( $(date +%s) - RUN_T0 )) -lt "${CHECK_BUDGET:-240}" ]; }
 run() { # name fn arg  (one retry after RETRY_GAP, default 20 s, so a single dropped request never pages)
-  local r v c x; : >"$LASTF"; : >"$LASTX"; r=$("$2" "${3:-}"); if [ -n "$r" ]; then sleep "${RETRY_GAP:-20}"; : >"$LASTF"; : >"$LASTX"; r=$("$2" "${3:-}"); fi
+  local r v c x
+  if ! budget_left; then SKIPPED+=("$1"); echo "skip $1 (run deadline ${CHECK_BUDGET:-240} s)"; return; fi
+  : >"$LASTF"; : >"$LASTX"; r=$("$2" "${3:-}"); if [ -n "$r" ] && budget_left; then sleep "${RETRY_GAP:-20}"; : >"$LASTF"; : >"$LASTX"; r=$("$2" "${3:-}"); fi
   if [ -z "$r" ]; then echo "pass $1"; return; fi
   c=$(sed -n 's/.*class=\([a-z_0-9]*\).*/\1/p' "$LASTF" | head -1)
   case "$c" in challenge) v=blocked;; unknown) v=ambiguous;; *) v=confirmed;; esac
@@ -187,6 +194,16 @@ case "$verdict" in blocked|ambiguous)   # two extra GETs of /robots.txt, only wh
 rm -f "$LASTF" "$LASTX"
 polled=$(poll "$ALERT_T" 6h); now=$(date +%s)
 last=$(printf '%s\n' "$polled" | grep -E "^[0-9]+ (ALERT|RECOVERED)" | tail -1); lt=${last%% *}; lm=${last#* }
+# Host page: an optional server-side health check may publish "HOST-STORE-DOWN ..." (urgent) to this same topic when the origin
+# itself serves 5xx, and "HOST-STORE-RECOVERED ..." afterwards. While that page is unresolved a monitor ALERT is recorded SILENTLY
+# (priority min, marker covered=host-store-down, no failed-run mail), so one incident pages once. A covered ALERT is announced
+# loudly as soon as the host page is resolved while the monitor still fails; its RECOVERED is silent (the host sends its own).
+hl=$(printf '%s\n' "$polled" | grep -E "^[0-9]+ HOST-STORE-(DOWN|RECOVERED)( |$)" | tail -1); HOST_DOWN=0
+case "$hl" in *" HOST-STORE-DOWN"*) HOST_DOWN=1;; esac
+# A host page covers only while THIS run proved the collector alive (its heartbeat check ran and passed): a server-side
+# check that died after paging can never send HOST-STORE-RECOVERED, and must not keep the monitor silent.
+case ",$names,${SKIPPED[*]:-}" in *,collector-dead-man,*|*collector-dead-man*) HOST_DOWN=0;; esac
+LAST_COVERED=0; case "$lm" in ALERT*" covered=host-store-down "*) LAST_COVERED=1;; esac
 # current inconclusive episode: a chain of INCONCLUSIVE/UNVERIFIED markers, each within EP_GAP s (default 40 min) of the previous one and
 # of now, not broken by ALERT/RECOVERED/CLEARED. -> start epoch, epoch of the last UNVERIFIED push, epoch of the last marker (0 = none)
 read -r EP_START EP_UNV EP_LAST < <(printf '%s\n' "$polled" | awk -v now="$now" -v gap="${EP_GAP:-2400}" '
@@ -196,6 +213,7 @@ read -r EP_START EP_UNV EP_LAST < <(printf '%s\n' "$polled" | awk -v now="$now" 
   END { if (start != "" && now - lastt <= gap) print start, unv + 0, lastt; else print "0 0 0" }')
 : "${EP_START:=0}" "${EP_UNV:=0}" "${EP_LAST:=0}"
 HARD_PUBLISHED=0; RESULT=${key:-ALL PASS}
+[ -z "$key" ] && [ ${#SKIPPED[@]} -gt 0 ] && RESULT="NOT CHECKED (run deadline, no failure found in the checks that ran): ${SKIPPED[*]}"
 if [ -n "$key" ] && [ "$verdict" = blocked ]; then
   elapsed=0; [ "$EP_START" -gt 0 ] && elapsed=$((now-EP_START))
   RESULT="INCONCLUSIVE - STORE STATUS UNVERIFIED (not a shop failure, not a pass): $key"
@@ -215,20 +233,27 @@ elif [ -n "$key" ]; then
                msg="ALERT $key STORE STATUS UNVERIFIED: the monitor got responses that are neither the shop nor a recognised hosting challenge. $detail runner_ip=$RIP $(ts)";;
     *)         title="MONITOR FAILURE - STORE STATUS UNVERIFIED"; prio=urgent; msg="ALERT $key $detail$(ts)";;   # not reachable: blocked is handled above
   esac
-  if [ "${lm%% *}" = ALERT ] && [ "${lm#ALERT }" != "$lm" ] && [ "$(echo "$lm" | sed -n 's/^ALERT \([^ ]*\) .*/\1/p')" = "$key" ] && [ $((now-${lt:-0})) -lt 3600 ]; then
+  if [ "$HOST_DOWN" = 1 ]; then prio=min; title="$title (host page already sent)"; msg="ALERT $key covered=host-store-down ${msg#ALERT "$key" }"; fi
+  if [ "${lm%% *}" = ALERT ] && [ "${lm#ALERT }" != "$lm" ] && [ "$(echo "$lm" | sed -n 's/^ALERT \([^ ]*\) .*/\1/p')" = "$key" ] && [ $((now-${lt:-0})) -lt 3600 ] \
+     && { [ "$LAST_COVERED" = 0 ] || [ "$HOST_DOWN" = 1 ]; }; then
     # same incident already announced within the hour: no new push and no failed run (no mail every 15 min); the run says it is ongoing
     RESULT="ONGOING (alert sent $((now-lt)) s ago): $key"
     echo "alert unchanged, not repeated (last $((now-lt)) s ago)"
     echo "::error title=AUREO monitor ONGOING incident::$key - alert already sent $(( (now-lt)/60 )) min ago; this run did not repeat it."
+  elif [ "$HOST_DOWN" = 1 ]; then pub "$title" "$prio" "$msg" || DELIVERY_FAILED=; RESULT="COVERED BY HOST PAGE (HOST-STORE-DOWN unresolved): $key"
+    echo "alert recorded silently, host page HOST-STORE-DOWN is unresolved: $key"
   else pub "$title" "$prio" "$msg"; echo "alert published: $key"; HARD_PUBLISHED=1; fi
 else
-  if [ "${lm%% *}" = ALERT ]; then pub "RECOVERED" default "RECOVERED all checks pass $(ts)"; echo "recovery published"
+  if [ ${#SKIPPED[@]} -gt 0 ]; then echo "no recovery/clear decision: checks not run before the deadline: ${SKIPPED[*]}"
+  elif [ "${lm%% *}" = ALERT ] && [ "$LAST_COVERED" = 1 ]; then pub "RECOVERED" min "RECOVERED all checks pass $(ts)" || DELIVERY_FAILED=; echo "recovery recorded silently (the alert was covered by the host page)"
+  elif [ "${lm%% *}" = ALERT ]; then pub "RECOVERED" default "RECOVERED all checks pass $(ts)"; echo "recovery published"
   elif [ "$EP_START" -gt 0 ]; then pub "monitor check restored" min "CLEARED all checks pass $(ts)" || DELIVERY_FAILED=; echo "inconclusive episode cleared (silent)"; fi
 fi
 # monitor liveness for the on-host dead-man (published only when the run completed)
 [ -z "${DRILL_MON_BASE:-}" ] && curl -sS -m 10 -o /dev/null -d "ok $(ts)" "$NTFY/$MON_T"
 while read -r k v; do case "$k" in S) SHED+=("$v");; N) NOTES+=("$v");; esac; done <"$SIDE"; rm -f "$SIDE"
 { echo "### AUREO external monitor $(ts)"; echo "result: $RESULT"; echo "shed/gate: ${SHED[*]:-n/a}"; echo "${NOTES[*]:-}"
+  [ ${#SKIPPED[@]} -gt 0 ] && echo "NOT CHECKED (run deadline): ${SKIPPED[*]}"
   [ -n "$key" ] && { echo "runner_ip: $RIP"; printf -- '- %s\n' "${DIAG[@]}"; [ ${#XDIAG[@]} -gt 0 ] && printf -- '- xdiag %s\n' "${XDIAG[@]}"
     [ ${#CONTROL[@]} -gt 0 ] && printf -- '- %s\n' "${CONTROL[@]}"; }; } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
 [ "${MONITOR_DRY:-}" = 1 ] && { echo "dry run result: $RESULT (exit 0: no publish, no failed-run mail)"; exit 0; }

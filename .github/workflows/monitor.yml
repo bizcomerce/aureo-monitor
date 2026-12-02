@@ -22,7 +22,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 10   # checks stop starting after CHECK_BUDGET (240 s) in monitor.sh, so the decision and publish always run
     steps:
       - uses: actions/checkout@v4
       - name: probe
