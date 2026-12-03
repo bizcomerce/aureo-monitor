@@ -33,6 +33,8 @@ jobs:
           DRILL_CART_PATH: ${{ github.event.inputs.drill == 'cart' && '/aureo-drill-nonexistent-cart/' || '' }}
           DRILL_HB_PATH: ${{ github.event.inputs.drill == 'collector' && '/aureo-drill-nonexistent-hb.txt' || '' }}
           HB_PATH: ${{ secrets.HB_PATH }}
+          AEP_HEALTH_URL: ${{ secrets.AEP_HEALTH_URL }}   # empty until the owner adds the secret: the AEP block is then inactive
+          AEP_HEALTH_KEY: ${{ secrets.AEP_HEALTH_KEY }}
           DRILL_MON_BASE: ${{ github.event.inputs.drill != '' && 'drill' || '' }}
           B0_EXPECT: ${{ github.event.inputs.b0expect || vars.B0_EXPECT || 'present' }}
           G5A_DRILL: ${{ github.event.inputs.drill == 'g5a' && '1' || '' }}
