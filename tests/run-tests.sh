@@ -293,7 +293,7 @@ t dry-challenge-exit-0 0 wrd challenge;     t dry-challenge-no-publish 0 pubs
 t dry-challenge-would-publish 1 grep -c '^dry run, not published: \[min\] AUREO monitor inconclusive | INCONCLUSIVE blocked:' "$W/out"
 t dry-challenge-result 1 grep -c '^dry run result: INCONCLUSIVE - STORE STATUS UNVERIFIED' "$W/out"
 t dry-normal-exit-0 0 wrd normal;           t dry-normal-result 1 grep -c '^dry run result: ALL PASS' "$W/out"
-# ---- AEP health block (owner GO 2026-12-03): AEP availability and Cloudflare-to-origin incidents, never touching the shop verdict ----
+# ---- AEP health block: AEP availability and Cloudflare-to-origin incidents, never touching the shop verdict ----
 AK=testkey-0123456789abcdef0123456789; export ARGLOG="$W/args"
 export AEP_M0=$(( $(date +%s) / 60 - 40 ))   # one base minute for the stub and the expectations
 aw() { local mode=$1; shift; : >"$ARGLOG"; AEP_HEALTH_URL=https://aep.test AEP_HEALTH_KEY=$AK "$@" wr "$mode"; }

@@ -249,7 +249,7 @@ else
   elif [ "${lm%% *}" = ALERT ]; then pub "RECOVERED" default "RECOVERED all checks pass $(ts)"; echo "recovery published"
   elif [ "$EP_START" -gt 0 ]; then pub "monitor check restored" min "CLEARED all checks pass $(ts)" || DELIVERY_FAILED=; echo "inconclusive episode cleared (silent)"; fi
 fi
-# ---- AEP health (owner GO 2026-12-03): AEP availability and Cloudflare-to-origin incidents, AFTER the shop decision. ----
+# ---- AEP health: AEP availability and Cloudflare-to-origin incidents, AFTER the shop decision. ----
 # It never changes the shop verdict, the exit code or the alert state machine above: its messages start with AEP-DOWN,
 # AEP-UP, AEP-UNREACHABLE or CF-ORIGIN (never ALERT/RECOVERED/HOST-STORE-), and a failed AEP publish does not fail the run.
 #   AEP-DOWN : /health answers but the last state save is older than 45 min, or /health was unreachable in two consecutive
