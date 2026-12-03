@@ -31,7 +31,7 @@ stubchk "$T"
 export NTFY_BASE=x HB_PATH=/hb DRILL_MON_BASE=t MONITOR_LIB=1 CANARY_PATH=/shop/?filter_color=black
 # shellcheck disable=SC1090
 . "$M"
-P=0; F=0; t() { local n=$1 want=$2; shift 2; local got; got=$("$@"); if [ "$got" = "$want" ]; then P=$((P+1)); else F=$((F+1)); echo "FAIL $n: want [$want] got [$got]"; fi; }
+P=0; F=0; t() { local n=$1 want=$2; shift 2; local got; [ -n "${ONLY:-}" ] && [[ ! "$n" =~ $ONLY ]] && return 0; got=$("$@"); if [ "$got" = "$want" ]; then P=$((P+1)); else F=$((F+1)); echo "FAIL $n: want [$want] got [$got]"; fi; }
 sc() { SCEN=$1; export SCEN; }
 B0_EXPECT=present
 sc '503|deny-expensive||deny|0.1'; t present-ok "" c_b0
@@ -129,7 +129,10 @@ case "$MODE" in challenge) code=200 srv=openresty kind=wsc loc= l3=;; cfchalleng
   proxy502) code=502 srv=openresty kind=empty loc= l3=;; transport) exit 7;;
   cartdown) [ "$q" = /cart/ ] && { code=500; kind=empty; };; hbstale) [ "$kind" = hb ] && kind=hbold;;
   uablock) case "$ua" in *AUREO-Synthetic/1.0*) code=200 srv=openresty kind=wsc loc= l3=;; esac;;   # blocks the monitor UA only (per-UA rule)
-  mixed) if [ "$q" = /cart/ ]; then code=500 kind=empty; else code=200 srv=openresty kind=wsc loc= l3=; fi;; esac
+  mixed) if [ "$q" = /cart/ ]; then code=500 kind=empty; else code=200 srv=openresty kind=wsc loc= l3=; fi;;
+  newcart) case "$q" in /cart/) code=302 kind=empty loc="https://aureo-collection.com/shop/?aureo-bag=open";; /checkout/) code=302 kind=empty loc=https://aureo-collection.com/shop/;; esac;;
+  newcart-bagdown) case "$q" in /cart/) code=302 kind=empty loc="https://aureo-collection.com/shop/?aureo-bag=open";; /shop/) code=500 kind=empty;; esac;;
+  cart-offsite) case "$q" in /cart/) code=302 kind=empty loc="https://evil.example/shop/?aureo-bag=open";; /checkout/) code=302 kind=empty loc=https://evil.example/shop/;; esac;; esac
 { printf 'HTTP/1.1 %s X\r\nServer: %s\r\n' "$code" "$srv"; [ -n "$loc" ] && printf 'Location: %s\r\n' "$loc"; [ -n "$l3" ] && printf 'X-Aureo-L3: %s\r\n' "$l3"
   [ "$kind" = wsc ] && printf 'Content-Type: text/html; charset=UTF-8\r\nDate: Sat, 31 Oct 2026 08:00:37 GMT\r\nSet-Cookie: i360_wsid=SECRETCOOKIEVALUE9; path=/\r\nX-Imunify-Test: SECRETHEADERVALUE7\r\n'; } >"$D"
 case "$kind" in cart) { echo '<body class="woocommerce-cart">'; head -c 3000 /dev/zero | tr '\0' a; } >"$o";;
@@ -326,5 +329,13 @@ t aep-does-not-change-shop-exit 1 eval 'AEPMODE=episode aw cartdown'
 mk_prev "300 HOST-STORE-DOWN x"
 t aep-episode-with-host-page-silent "min" eval 'AEPMODE=episode aw normal >/dev/null; grep "Cloudflare-to-origin" "$PUBLOG" | cut -d"|" -f3'
 unset PREV ARGLOG AEP_M0
+# ---- cart UI with the bag over the shop: a same-site redirect is healthy only when the page it leads to renders ----------------
+unset PREV
+t newcart-exit-0 0 wr newcart;              t newcart-silent 0 eval 'wr newcart >/dev/null; pubs'
+t newcart-bagdown-exit-1 1 wr newcart-bagdown
+t newcart-bagdown-reason 1 eval 'wr newcart-bagdown >/dev/null; grep -c "cart-en:cart_bag_http_500" "$PUBLOG"'
+t cart-offsite-exit-1 1 wr cart-offsite
+t cart-offsite-cart-reason 1 eval 'wr cart-offsite >/dev/null; grep -c "cart-en:cart_http_302" "$PUBLOG"'
+t cart-offsite-checkout-reason 1 eval 'wr cart-offsite >/dev/null; grep -c "checkout-en:checkout_redirect_not_cart" "$PUBLOG"'
 rm -rf "$W"
 echo "pass $P fail $F"; [ "$F" = 0 ]

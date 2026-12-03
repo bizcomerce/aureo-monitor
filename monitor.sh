@@ -85,13 +85,23 @@ over() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a+0>b+0)}'; }
 
 # each check echoes "" on pass or a short reason on fail
 c_cart()  { fetch "$1"; [ -n "$F_WALL" ] && { echo "wall_denied_transactional"; return; }
+  # the cart UI may answer the cart page with a same-site redirect that opens the bag over the shop; that is healthy
+  # only when the page it leads to renders (followed once, same checks minus the cart marker)
+  if [ "$F_CODE" = 302 ] || [ "$F_CODE" = 303 ]; then
+    case "$F_LOC" in "$BASE"/*aureo-bag=open*) ;; *) echo "cart_http_$F_CODE"; return;; esac
+    fetch "${F_LOC#"$BASE"}"; [ -n "$F_WALL" ] && { echo "wall_denied_transactional"; return; }
+    [ "$F_CODE" = 200 ] || { echo "cart_bag_http_$F_CODE"; return; }
+    [ "$F_BYTES" -ge 2000 ] || { echo "cart_bag_small"; return; }
+    over "$F_TTFB" 10 && { echo "cart_slow"; return; }; note S "${F_GATE:-}"; return
+  fi
   [ "$F_CODE" = 200 ] || { echo "cart_http_$F_CODE"; return; }
   [ "$F_BYTES" -ge 2000 ] || { echo "cart_small"; return; }
   [ "$F_MARK" = 1 ] || { echo "cart_marker_missing"; return; }
   over "$F_TTFB" 10 && { echo "cart_slow"; return; }; note S "${F_GATE:-}"; }
 c_chk()   { fetch "$1"; [ -n "$F_WALL" ] && { echo "wall_denied_transactional"; return; }
   case "$F_CODE" in 301|302|303|307|308) ;; *) echo "checkout_http_$F_CODE"; return;; esac
-  case "$F_LOC" in */cart/|*/cart-it/|*cart*) ;; *) echo "checkout_redirect_not_cart"; return;; esac
+  # an empty-cart checkout redirects to the cart, or (cart UI with the bag over the shop) to the shop: same site only
+  case "$F_LOC" in */cart/|*/cart-it/|*cart*) ;; "$BASE"/shop/*|"$BASE"/*/shop-*) ;; *) echo "checkout_redirect_not_cart"; return;; esac
   over "$F_TTFB" 10 && { echo "checkout_slow"; return; }; }
 c_l3()    { fetch "$KEYLESS_PATH"; [ "$F_CODE" = 400 ] || { echo "l3_keyless_http_$F_CODE"; return; }
   [ -n "$F_L3" ] || { echo "l3_header_missing"; return; }; note S "L3:$F_L3"; }
