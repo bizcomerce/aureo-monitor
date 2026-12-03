@@ -249,6 +249,49 @@ else
   elif [ "${lm%% *}" = ALERT ]; then pub "RECOVERED" default "RECOVERED all checks pass $(ts)"; echo "recovery published"
   elif [ "$EP_START" -gt 0 ]; then pub "monitor check restored" min "CLEARED all checks pass $(ts)" || DELIVERY_FAILED=; echo "inconclusive episode cleared (silent)"; fi
 fi
+# ---- AEP health (owner GO 2026-12-03): AEP availability and Cloudflare-to-origin incidents, AFTER the shop decision. ----
+# It never changes the shop verdict, the exit code or the alert state machine above: its messages start with AEP-DOWN,
+# AEP-UP, AEP-UNREACHABLE or CF-ORIGIN (never ALERT/RECOVERED/HOST-STORE-), and a failed AEP publish does not fail the run.
+#   AEP-DOWN : /health answers but the last state save is older than 45 min, or /health was unreachable in two consecutive
+#              runs. Pushed at most once per 6 h while it lasts; AEP-UP (silent) when it is back.
+#   CF-ORIGIN: in the Worker's minute series, >= 3 consecutive minutes with Cloudflare 520..526 (no origin answer) at
+#              >= 2 % of >= 50 requests. Once per episode (keyed by its first minute). Silent (priority min) while a shop
+#              alert or HOST-STORE-DOWN is active this run, so one incident never pages twice. The series is about 35 min
+#              behind (Analytics lag + 30-min save): an incident record, not live paging -- the checks above page live.
+# The key reaches curl through -K - (stdin), never as an argument.
+if [ -n "${AEP_HEALTH_URL:-}" ] && [ -n "${AEP_HEALTH_KEY:-}" ] && [ "${MONITOR_DRY:-}" != 1 ]; then
+  apub() { local keep=${DELIVERY_FAILED:-}; pub "$@"; DELIVERY_FAILED=$keep; }
+  ah=$(printf 'url = "%s/health?k=%s"\n' "${AEP_HEALTH_URL%/}" "$AEP_HEALTH_KEY" | curl -sS -m 10 -w '\n%{http_code}' -K - 2>/dev/null) || ah=$'\n000'
+  acode=${ah##*$'\n'}; abody=${ah%$'\n'*}; aage=
+  [ "$acode" = 200 ] && { asv=$(printf '%s' "$abody" | sed -n 's/.*"savedAt":\([0-9]*\).*/\1/p'); [ -n "$asv" ] && aage=$(( (now*1000 - asv) / 60000 )); }
+  alast=$(printf '%s\n' "$polled" | grep -E "^[0-9]+ AEP-(DOWN|UP)( |$)" | tail -1)
+  adown_recent=$(printf '%s\n' "$polled" | awk -v t=$((now-21600)) '$1>=t && $2=="AEP-DOWN"' | tail -1)
+  aunr_prev=$(printf '%s\n' "$polled" | awk -v t=$((now-2700)) '$1>=t && $2=="AEP-UNREACHABLE"' | tail -1)
+  adown=0; awhy=
+  if [ "$acode" != 200 ]; then
+    if [ -n "$aunr_prev" ]; then adown=1; awhy="health unreachable twice (http $acode)"; else apub "AEP check" min "AEP-UNREACHABLE http $acode $(ts)"; echo "AEP health unreachable once (http $acode): recorded silently"; fi
+  elif [ -z "$aage" ] || [ "$aage" -gt 45 ]; then adown=1; awhy="last state save ${aage:-unknown} min ago (cron stopped?)"; fi
+  if [ "$adown" = 1 ]; then
+    if [ -z "$adown_recent" ]; then apub "AEP DOWN" default "AEP-DOWN $awhy $(ts)"; echo "AEP down published: $awhy"; else echo "AEP down, already announced within 6 h: $awhy"; fi
+  elif [ "$acode" = 200 ] && [ "${alast#* }" != "${alast#* AEP-DOWN}" ]; then apub "AEP back" min "AEP-UP state saved ${aage} min ago $(ts)"; echo "AEP back (silent)"; fi
+  if [ "$acode" = 200 ]; then
+    aep=$(printf '%s' "$abody" | sed -n 's/.*"series":\[\(\[[0-9,null]*\]\(,\[[0-9,null]*\]\)*\)\].*/\1/p' | sed 's/\],\[/\n/g; s/[][]//g' | \
+      awk -F, '{ m=$1; r=$2+0; e=$4+$5+$6; bad=(r>=50 && e*100>=2*r)
+                 if (bad && run>0 && m==pm+1) { run++; s+=e; q+=r } else if (bad) { run=1; f=m; s=e; q=r } else run=0
+                 if (run>=3) { bf=f; bl=run; bs=s; bq=q }
+                 pm=m }
+               END { if (bl) print bf, bl, bs, bq }')
+    if [ -n "$aep" ]; then
+      read -r af an asum areq <<<"$aep"
+      if printf '%s\n' "$polled" | grep -q " CF-ORIGIN $af "; then echo "CF-ORIGIN episode $af already recorded"
+      else
+        aprio=default; [ -n "$key" ] && aprio=min; [ "$HOST_DOWN" = 1 ] && aprio=min
+        apub "Cloudflare-to-origin errors" "$aprio" "CF-ORIGIN $af $(date -u -d @$((af*60)) +%FT%TZ) ${an} min, ${asum} x 52x of ${areq} requests (no origin answer); origin 5xx and shop checks reported separately"
+        echo "CF-ORIGIN episode published ($aprio): $af"; fi
+    fi
+  fi
+  note N "aep_health_http=$acode aep_save_age_min=${aage:-?}"
+fi
 # monitor liveness for the on-host dead-man (published only when the run completed)
 [ -z "${DRILL_MON_BASE:-}" ] && curl -sS -m 10 -o /dev/null -d "ok $(ts)" "$NTFY/$MON_T"
 while read -r k v; do case "$k" in S) SHED+=("$v");; N) NOTES+=("$v");; esac; done <"$SIDE"; rm -f "$SIDE"

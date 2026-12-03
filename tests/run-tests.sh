@@ -104,10 +104,19 @@ rm -rf "$G"
 W=$(mktemp -d); PUBLOG="$W/pub"; export PUBLOG
 cat >"$W/curl" <<'STUB'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >>"${ARGLOG:-/dev/null}"   # every curl command line (secret-leak checks)
 o=/dev/null; D=/dev/null; w=; d=; U=; ti=; pr=; ua=
 while [ $# -gt 0 ]; do case "$1" in -o) o=$2; shift;; -D) D=$2; shift;; -w) w=$2; shift;; -d) d=$2; shift;;
-  -H) case "$2" in Title:*) ti=${2#Title: };; Priority:*) pr=${2#Priority: };; esac; shift;; -m) shift;; -A) ua=$2; shift;; -*) ;; *) U=$1;; esac; shift; done
-case "$U" in https://ntfy.sh/*) [ -n "$d" ] && { printf '%s|%s|%s|%s\n' "${U#https://ntfy.sh/}" "$ti" "$pr" "$d" >>"$PUBLOG"; [ -n "$w" ] && printf 200; }
+  -H) case "$2" in Title:*) ti=${2#Title: };; Priority:*) pr=${2#Priority: };; esac; shift;; -m) shift;; -A) ua=$2; shift;;
+  -K) U=$(sed -n 's/^url = "\(.*\)"$/\1/p');; -*) ;; *) U=$1;; esac; shift; done
+case "$U" in https://aep.test/*)   # AEP /health by AEPMODE: ok | stale | episode | http500
+    nowms=$(( $(date +%s) * 1000 )); m=${AEP_M0:-$(( $(date +%s) / 60 - 40 ))}
+    case "${AEPMODE:-ok}" in http500) [ -n "$w" ] && printf '\n500'; exit 0;;
+      stale) b="{\"ok\":true,\"savedAt\":$(( nowms - 3600000 )),\"series\":[]}";;
+      episode) b="{\"ok\":true,\"savedAt\":$(( nowms - 600000 )),\"series\":[[$m,500,0,0,0,0],[$((m+1)),500,0,12,0,0],[$((m+2)),400,0,9,1,0],[$((m+3)),300,0,7,0,0],[$((m+4)),500,0,0,0,0]]}";;
+      *) b="{\"ok\":true,\"savedAt\":$(( nowms - 600000 )),\"series\":[[$m,500,0,0,0,0],[$((m+1)),500,0,1,0,0]]}";; esac
+    printf '%s' "$b"; [ -n "$w" ] && printf '\n200'; exit 0;;
+  https://ntfy.sh/*) [ -n "$d" ] && { printf '%s|%s|%s|%s\n' "${U#https://ntfy.sh/}" "$ti" "$pr" "$d" >>"$PUBLOG"; [ -n "$w" ] && printf 200; }
     case "$U" in *-alert/json\?poll=1*) [ -n "${PREV:-}" ] && printf '%s\n' "$PREV";; esac; exit 0;;   # PREV = last "<epoch> <message>"
   https://api.ipify.org*) printf '203.0.113.7'; exit 0;; esac
 [ -n "${FETCH_DELAY:-}" ] && sleep "$FETCH_DELAY"   # a slow / hanging shop (run-deadline tests)
@@ -284,5 +293,38 @@ t dry-challenge-exit-0 0 wrd challenge;     t dry-challenge-no-publish 0 pubs
 t dry-challenge-would-publish 1 grep -c '^dry run, not published: \[min\] AUREO monitor inconclusive | INCONCLUSIVE blocked:' "$W/out"
 t dry-challenge-result 1 grep -c '^dry run result: INCONCLUSIVE - STORE STATUS UNVERIFIED' "$W/out"
 t dry-normal-exit-0 0 wrd normal;           t dry-normal-result 1 grep -c '^dry run result: ALL PASS' "$W/out"
+# ---- AEP health block (owner GO 2026-12-03): AEP availability and Cloudflare-to-origin incidents, never touching the shop verdict ----
+AK=testkey-0123456789abcdef0123456789; export ARGLOG="$W/args"
+export AEP_M0=$(( $(date +%s) / 60 - 40 ))   # one base minute for the stub and the expectations
+aw() { local mode=$1; shift; : >"$ARGLOG"; AEP_HEALTH_URL=https://aep.test AEP_HEALTH_KEY=$AK "$@" wr "$mode"; }
+unset PREV
+t aep-off-no-activity 0 eval 'wr normal >/dev/null; grep -c "aep.test" "$W/out"'
+t aep-ok-exit-0 0 eval 'AEPMODE=ok aw normal'
+t aep-ok-no-publish 0 pubs
+t aep-ok-noted 1 eval 'grep -c "aep_health_http=200" "$W/sum"'
+t aep-key-never-in-argv 0 eval 'grep -c "$AK" "$ARGLOG"'
+t aep-stale-exit-0 0 eval 'AEPMODE=stale aw normal'
+t aep-stale-published "AUREO AEP DOWN|default" eval 'cut -d"|" -f2,3 "$PUBLOG"'
+t aep-stale-body-prefix 1 eval 'cut -d"|" -f4 "$PUBLOG" | grep -cE "^AEP-DOWN last state save (59|60) min ago"'
+mk_prev "3600 AEP-DOWN last state save 55 min ago x"
+t aep-stale-repeat-quiet 0 eval 'AEPMODE=stale aw normal >/dev/null; pubs'
+t aep-recovered-silent "AUREO AEP back|min" eval 'AEPMODE=ok aw normal >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+unset PREV
+t aep-unreachable-once-silent "AUREO AEP check|min" eval 'AEPMODE=http500 aw normal >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+t aep-unreachable-once-exit-0 0 eval 'AEPMODE=http500 aw normal'
+mk_prev "1800 AEP-UNREACHABLE http 500 x"
+t aep-unreachable-twice-down "AUREO AEP DOWN|default" eval 'AEPMODE=http500 aw normal >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+unset PREV
+t aep-episode-published "AUREO Cloudflare-to-origin errors|default" eval 'AEPMODE=episode aw normal >/dev/null; cut -d"|" -f2,3 "$PUBLOG"'
+t aep-episode-counts 1 eval 'grep -c "CF-ORIGIN [0-9]* [0-9T:Z-]* 3 min, 29 x 52x of 1200 requests" "$PUBLOG"'
+EK=$(( AEP_M0 + 1 )); mk_prev "900 CF-ORIGIN $EK x"
+t aep-episode-once 0 eval 'AEPMODE=episode aw normal >/dev/null; pubs'
+unset PREV
+t aep-episode-with-shop-alert-silent "min" eval 'AEPMODE=episode aw cartdown >/dev/null; grep "Cloudflare-to-origin" "$PUBLOG" | cut -d"|" -f3'
+t aep-shop-alert-still-urgent 1 eval 'grep -c "|AUREO SALES/WALL ALERT|urgent|" "$PUBLOG"'
+t aep-does-not-change-shop-exit 1 eval 'AEPMODE=episode aw cartdown'
+mk_prev "300 HOST-STORE-DOWN x"
+t aep-episode-with-host-page-silent "min" eval 'AEPMODE=episode aw normal >/dev/null; grep "Cloudflare-to-origin" "$PUBLOG" | cut -d"|" -f3'
+unset PREV ARGLOG AEP_M0
 rm -rf "$W"
 echo "pass $P fail $F"; [ "$F" = 0 ]
